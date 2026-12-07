@@ -157,7 +157,7 @@
 <script>
 (() => {
   const canvas = document.getElementById('c');
-  const ctx = canvas.getContext('2d');
+  let ctx = canvas.getContext('2d');     // swapped to an off-screen context while the scene is painted
   const hud = document.getElementById('hud');
 
   // ---------- grid math ----------
@@ -216,9 +216,16 @@
   let prevTool = 'line';             // tool to return to after picking a colour
 
   const KEY = 'iso-draw-v1';
-  function save() {
+  // Writing the whole drawing to browser storage gets slow as it grows, so it is
+  // done shortly after the last change rather than on every single one.
+  let saveT = null;
+  function saveNow() {
+    clearTimeout(saveT); saveT = null;
     try { localStorage.setItem(KEY, JSON.stringify({ strokes, layers, activeLayer, scale, camX, camY, showGrid })); } catch (e) {}
   }
+  function save() { clearTimeout(saveT); saveT = setTimeout(saveNow, 500); }
+  addEventListener('pagehide', () => { if (saveT) saveNow(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden && saveT) saveNow(); });
   function load() {
     try {
       const d = JSON.parse(localStorage.getItem(KEY));
@@ -245,32 +252,72 @@
   function homeView() { scale = 1; camX = -W / 2; camY = -H / 2; }
 
   // ---------- rendering ----------
-  let queued = false;
-  function redraw() { if (!queued) { queued = true; requestAnimationFrame(draw); } }
+  // Painting every stroke is the expensive part, so it happens as rarely as possible:
+  //  • The finished scene is kept in two off-screen images. sceneA holds the
+  //    background, grid and every layer up to the current one; sceneB holds the
+  //    layers above it. Moving the mouse or drawing a stroke only re-composites
+  //    those two images with the in-progress stroke between them.
+  //  • When the scene does need re-painting, strokes outside the view are skipped,
+  //    strokes too small to see become single dots, over-dense freehand points are
+  //    thinned, and neighbouring lines of the same colour and width share one path.
+  //  • If a re-paint is still slow, panning and zooming slide / stretch the old
+  //    images, and the sharp re-paint happens when the gesture pauses.
+  const mainCtx = ctx;
+  const sceneA = document.createElement('canvas'), sceneB = document.createElement('canvas');
+  const ctxA = sceneA.getContext('2d'), ctxB = sceneB.getContext('2d');
+  // Only the time spent issuing drawing commands can be measured here; the browser
+  // rasterises them afterwards, which took roughly 3x longer again when measured.
+  // So a re-paint whose commands take over 4 ms is treated as too slow to redo on
+  // every pan/zoom frame.
+  const SLOW_MS = 4;
+  let cache = null;                  // camera + background the scene images were painted with
+  let hasUpper = false, sceneCost = 0, settleTimer = null;
+  let dirty = 2, queued = false;     // 0 = overlays only · 1 = camera moved · 2 = content changed
+  function redraw(what = 2) {
+    if (what > dirty) dirty = what;
+    if (!queued) { queued = true; requestAnimationFrame(draw); }
+  }
 
   function resize() {
     placeLayers();
     dpr = window.devicePixelRatio || 1;
     W = innerWidth; H = innerHeight;
-    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    for (const cv of [canvas, sceneA, sceneB]) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+    cache = null;
     redraw();
   }
 
+  // World-space bounding box of a finished stroke, worked out once per stroke.
+  const boxes = new WeakMap();
+  function bbox(st) {
+    let b = boxes.get(st);
+    if (!b) {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const p of st.pts) {
+        if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0];
+        if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1];
+      }
+      boxes.set(st, b = [x0, y0, x1, y1]);
+    }
+    return b;
+  }
+
+  const GRID_R = [1.1, 1.5, 2.1];    // dot radius per tier
+  const gridTier = (i, j) => (i % 4 === 0 && j % 4 === 0) ? 2 : (i % 2 === 0 && j % 2 === 0) ? 1 : 0;
   function buildGrid() {
     const s = spacing();
     const fade = s * scale / MIN_PX - 1;         // 0 → finest level just appeared, 1 → about to subdivide
     const [x0, y0] = toWorld(0, 0), [x1, y1] = toWorld(W, H);
     const tiers = [new Path2D(), new Path2D(), new Path2D()];
-    const radii = [1.1, 1.5, 2.1];
     const iA = Math.ceil(x0 / (C * s)), iB = Math.floor(x1 / (C * s));
     for (let i = iA; i <= iB; i++) {
       const jA = Math.ceil(y0 / s - i / 2), jB = Math.floor(y1 / s - i / 2);
       const sx = (i * C * s - camX) * scale;
       for (let j = jA; j <= jB; j++) {
         const sy = ((i / 2 + j) * s - camY) * scale;
-        const t = (i % 4 === 0 && j % 4 === 0) ? 2 : (i % 2 === 0 && j % 2 === 0) ? 1 : 0;
-        tiers[t].moveTo(sx + radii[t], sy);
-        tiers[t].arc(sx, sy, radii[t], 0, 6.2832);
+        const t = gridTier(i, j);
+        tiers[t].moveTo(sx + GRID_R[t], sy);
+        tiers[t].arc(sx, sy, GRID_R[t], 0, 6.2832);
       }
     }
     // Each tier eases toward the look of the tier above it as you zoom in,
@@ -293,60 +340,164 @@
     path.closePath();
     return path;
   }
+  // Add the grid dots that lie inside one fill to `tiers`. Only the lattice points
+  // within the fill's own on-screen box are looked at, so a small fill costs
+  // almost nothing. Dots exactly on the outline are left to the base grid.
+  function addFillDots(st, tiers, view) {
+    const s = spacing(), b = bbox(st), p = st.pts, eps2 = (s * 1e-6) ** 2;
+    const x0 = Math.max(b[0], view[0]), x1 = Math.min(b[2], view[2]);
+    const y0 = Math.max(b[1], view[1]), y1 = Math.min(b[3], view[3]);
+    for (let i = Math.ceil(x0 / (C * s)), iB = Math.floor(x1 / (C * s)); i <= iB; i++) {
+      const x = i * C * s;
+      for (let j = Math.ceil(y0 / s - i / 2), jB = Math.floor(y1 / s - i / 2); j <= jB; j++) {
+        const y = (i / 2 + j) * s;
+        let inside = false, onEdge = false;
+        for (let k = 0, q = p.length - 1; k < p.length; q = k++) {
+          const ax = p[k][0], ay = p[k][1], dx = p[q][0] - ax, dy = p[q][1] - ay;
+          if ((ay > y) !== (ay + dy > y) && x < dx * (y - ay) / dy + ax) inside = !inside;
+          const l2 = dx * dx + dy * dy;
+          const t = l2 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0;
+          const ex = x - ax - t * dx, ey = y - ay - t * dy;
+          if (ex * ex + ey * ey < eps2) { onEdge = true; break; }
+        }
+        if (!inside || onEdge) continue;
+        const t = gridTier(i, j), sx = (x - camX) * scale, sy = (y - camY) * scale;
+        tiers[t].moveTo(sx + GRID_R[t], sy);
+        tiers[t].arc(sx, sy, GRID_R[t], 0, 6.2832);
+      }
+    }
+  }
 
   const inkColor = c => c === 'ink' ? (dark ? '#f1efe9' : '#23211d') : c;
 
+  // Add one stroke's outline to the current path (no beginPath / stroke here, so
+  // many strokes can share a path). Freehand points closer together than about a
+  // pixel on screen are skipped: when zoomed out, most of them are.
+  let tx = new Float64Array(1024), ty = new Float64Array(1024);
+  function tracePath(st) {
+    const p = st.pts, n = p.length;
+    if (n < 2) return;
+    if (n === 2) {
+      ctx.moveTo((p[0][0] - camX) * scale, (p[0][1] - camY) * scale);
+      ctx.lineTo((p[1][0] - camX) * scale, (p[1][1] - camY) * scale);
+      return;
+    }
+    if (n > tx.length) { tx = new Float64Array(n * 2); ty = new Float64Array(n * 2); }
+    let m = 0;
+    for (let k = 0; k < n; k++) {
+      const x = (p[k][0] - camX) * scale, y = (p[k][1] - camY) * scale;
+      if (k && k < n - 1 && Math.abs(x - tx[m - 1]) + Math.abs(y - ty[m - 1]) < 1.2) continue;
+      tx[m] = x; ty[m] = y; m++;
+    }
+    ctx.moveTo(tx[0], ty[0]);
+    for (let k = 1; k < m - 1; k++) ctx.quadraticCurveTo(tx[k], ty[k], (tx[k] + tx[k + 1]) / 2, (ty[k] + ty[k + 1]) / 2);
+    ctx.lineTo(tx[m - 1], ty[m - 1]);
+  }
   function drawStroke(st, colorOverride, widthOverride) {
-    const p = st.pts;
-    if (p.length < 2) return;
     ctx.strokeStyle = colorOverride || inkColor(st.color);
     ctx.lineWidth = widthOverride || st.w;
-    ctx.beginPath();
-    let [x, y] = toScreen(p[0][0], p[0][1]);
-    ctx.moveTo(x, y);
-    if (p.length === 2) {
-      [x, y] = toScreen(p[1][0], p[1][1]); ctx.lineTo(x, y);
-    } else {
-      for (let k = 1; k < p.length - 1; k++) {
-        const [ax, ay] = toScreen(p[k][0], p[k][1]);
-        const [bx, by] = toScreen(p[k + 1][0], p[k + 1][1]);
-        ctx.quadraticCurveTo(ax, ay, (ax + bx) / 2, (ay + by) / 2);
+    ctx.beginPath(); tracePath(st); ctx.stroke();
+  }
+
+  function paintFills(fills, grid, view) {
+    let dotRgb = null, tiers = null;
+    const flushDots = () => { if (tiers) paintGrid({ tiers, alphas: grid.alphas }, dotRgb, 1.6); tiers = null; };
+    for (const st of fills) {
+      const b = bbox(st), size = Math.max(b[2] - b[0], b[3] - b[1]) * scale;
+      if (size < 0.3) continue;                    // far too small to see
+      const rgb = dotRgbOn(st.color);
+      if (rgb !== dotRgb) { flushDots(); dotRgb = rgb; }   // earlier dots must go down before a differently-dotted fill covers them
+      ctx.fillStyle = inkColor(st.color); ctx.fill(polyPath(st.pts));
+      if (showGrid && size >= 6) {
+        if (!tiers) tiers = [new Path2D(), new Path2D(), new Path2D()];
+        addFillDots(st, tiers, view);
       }
-      [x, y] = toScreen(p[p.length - 1][0], p[p.length - 1][1]); ctx.lineTo(x, y);
     }
-    ctx.stroke();
+    flushDots();
+  }
+  function paintLines(lines) {
+    let key = null, count = 0;
+    for (const st of lines) {
+      const k = st.color + '|' + st.w;
+      if (k !== key || count > 1500) {             // new style, or the shared path is getting long
+        if (key !== null) ctx.stroke();
+        ctx.beginPath(); ctx.strokeStyle = inkColor(st.color); ctx.lineWidth = st.w;
+        key = k; count = 0;
+      }
+      const b = bbox(st);
+      if (Math.max(b[2] - b[0], b[3] - b[1]) * scale < 1) {   // smaller than a pixel: a dot will do
+        const x = (b[0] - camX) * scale, y = (b[1] - camY) * scale;
+        ctx.moveTo(x, y); ctx.lineTo(x, y); count++;
+      } else { tracePath(st); count += st.pts.length; }
+    }
+    if (key !== null) ctx.stroke();
+  }
+
+  function renderScene() {
+    const t0 = performance.now();
+    const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
+    const grid = buildGrid();
+    const [vx0, vy0] = toWorld(0, 0), [vx1, vy1] = toWorld(W, H), view = [vx0, vy0, vx1, vy1];
+    // Sort the strokes that are actually on screen into their layers.
+    const byLayer = new Map(layers.map(l => [l.id, { fills: [], lines: [] }]));
+    for (const st of strokes) {
+      const bucket = byLayer.get(st.layer);
+      if (!bucket) continue;
+      const b = bbox(st), pad = st.tool === 'fill' ? 0 : (st.w / 2 + 1) / scale;
+      if (b[2] + pad < vx0 || b[0] - pad > vx1 || b[3] + pad < vy0 || b[1] - pad > vy1) continue;
+      (st.tool === 'fill' ? bucket.fills : bucket.lines).push(st);
+    }
+    const prep = c => { ctx = c; ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.lineCap = 'round'; ctx.lineJoin = 'round'; };
+    prep(ctxA);
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+    if (showGrid) paintGrid(grid, dark ? '255,255,255' : '40,36,28', 1);
+    const split = layers.findIndex(l => l.id === activeLayer);
+    hasUpper = false;
+    // Layers are painted bottom to top. Inside a layer: fills first, with the grid
+    // dots re-drawn on them in a contrasting colour, then that layer's lines.
+    layers.forEach((layer, n) => {
+      if (n === split + 1) { prep(ctxB); ctx.clearRect(0, 0, W, H); }
+      if (!layer.visible) return;
+      const bucket = byLayer.get(layer.id);
+      if (n > split && (bucket.fills.length || bucket.lines.length)) hasUpper = true;
+      paintFills(bucket.fills, grid, view);
+      paintLines(bucket.lines);
+    });
+    ctx = mainCtx;
+    cache = { scale, camX, camY, bg };
+    sceneCost = performance.now() - t0;
   }
 
   function draw() {
     queued = false;
+    if (dirty === 2 || !cache || (dirty === 1 && sceneCost <= SLOW_MS)) {
+      clearTimeout(settleTimer); renderScene();
+    } else if (dirty === 1) {                      // heavy scene, camera moving: reuse the images, sharpen when it stops
+      clearTimeout(settleTimer); settleTimer = setTimeout(() => redraw(2), 140);
+    }
+    dirty = 0;
+
+    const exact = cache.scale === scale && cache.camX === camX && cache.camY === camY;
+    const blit = img => {
+      if (exact) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(img, 0, 0); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); }
+      else { const k = scale / cache.scale; ctx.drawImage(img, (cache.camX - camX) * scale, (cache.camY - camY) * scale, W * k, H * k); }
+    };
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--bg');
-    ctx.fillRect(0, 0, W, H);
-    const grid = buildGrid();
-    if (showGrid) paintGrid(grid, dark ? '255,255,255' : '40,36,28', 1);
+    if (!exact) { ctx.fillStyle = cache.bg; ctx.fillRect(0, 0, W, H); }
+    blit(sceneA);
     ctx.lineCap = 'round'; ctx.lineJoin = 'round';
 
-    // Layers are painted bottom to top. Inside a layer: fills first, with the
-    // grid dots re-drawn on each fill in a contrasting colour (so they show
-    // through), then that layer's lines.
-    for (const layer of layers) {
-      if (!layer.visible) continue;
-      for (const st of strokes) {
-        if (st.layer !== layer.id || st.tool !== 'fill') continue;
-        const path = polyPath(st.pts);
-        ctx.fillStyle = inkColor(st.color); ctx.fill(path);
-        if (showGrid) { ctx.save(); ctx.clip(path); paintGrid(grid, dotRgbOn(st.color), 1.6); ctx.restore(); }
-      }
-      if (fillDraft && fillDraft.layer === layer.id) {
-        const pts = hover ? [...fillDraft.pts, hover] : fillDraft.pts;
-        const path = polyPath(pts);
-        ctx.globalAlpha = 0.4; ctx.fillStyle = inkColor(fillDraft.color); ctx.fill(path);
-        ctx.globalAlpha = 1; ctx.strokeStyle = inkColor(fillDraft.color); ctx.lineWidth = 1.5;
-        ctx.setLineDash([5, 4]); ctx.stroke(path); ctx.setLineDash([]);
-      }
-      for (const st of strokes) if (st.layer === layer.id && st.tool !== 'fill') drawStroke(st);
-      if (draft && draft.layer === layer.id) drawStroke(draft);
+    // In-progress work belongs to the current layer, so it goes between the two images.
+    if (fillDraft) {
+      const pts = hover ? [...fillDraft.pts, hover] : fillDraft.pts;
+      const path = polyPath(pts);
+      ctx.globalAlpha = 0.4; ctx.fillStyle = inkColor(fillDraft.color); ctx.fill(path);
+      ctx.globalAlpha = 1; ctx.strokeStyle = inkColor(fillDraft.color); ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 4]); ctx.stroke(path); ctx.setLineDash([]);
     }
+    if (draft) drawStroke(draft);
+    if (hasUpper) blit(sceneB);
+
     if (eraseTarget && eraseTarget.tool === 'fill') {
       const path = polyPath(eraseTarget.pts);
       ctx.fillStyle = 'rgba(229,72,77,0.55)'; ctx.fill(path);
@@ -484,6 +635,8 @@
       for (let n = strokes.length - 1; n >= 0; n--) {
         const st = strokes[n], p = st.pts, tol = st.w / 2 + 6;
         if (st.layer !== layer.id || st.tool === 'fill') continue;
+        const b = bbox(st), wt = tol / scale;        // cheap box check before walking the points
+        if (wx < b[0] - wt || wx > b[2] + wt || wy < b[1] - wt || wy > b[3] + wt) continue;
         let [ax, ay] = toScreen(p[0][0], p[0][1]);
         for (let k = 1; k < p.length; k++) {
           const [bx, by] = toScreen(p[k][0], p[k][1]);
@@ -496,6 +649,8 @@
       for (let n = strokes.length - 1; n >= 0; n--) {
         const st = strokes[n], p = st.pts;
         if (st.layer !== layer.id || st.tool !== 'fill') continue;
+        const b = bbox(st);
+        if (wx < b[0] || wx > b[2] || wy < b[1] || wy > b[3]) continue;
         let inside = false;
         for (let k = 0, j = p.length - 1; k < p.length; j = k++) {
           if ((p[k][1] > wy) !== (p[j][1] > wy) &&
@@ -577,7 +732,7 @@
       const start = snap(...toWorld(e.clientX, e.clientY));
       draft = { tool, color, w: width, layer: activeLayer, pts: [start, start] };
     }
-    redraw();
+    redraw(0);
   });
 
   canvas.addEventListener('pointermove', e => {
@@ -606,7 +761,7 @@
       else if (tool === 'pick') { cursor = [e.clientX, e.clientY]; pickTarget = spaceDown ? null : strokeAt(e.clientX, e.clientY); }
       else hover = spaceDown ? null : snap(w[0], w[1]);
     }
-    redraw();
+    redraw(mode === 'pan' || mode === 'pinch' ? 1 : 0);
   });
 
   function endPointer(e) {
@@ -621,14 +776,13 @@
     }
     if (pointers.size === 0) { mode = null; canvas.classList.remove('panning'); save(); }
     else if (mode === 'pinch' && pointers.size < 2) mode = 'idle-after-pinch';
-    redraw();
+    redraw(0);
   }
   canvas.addEventListener('pointerup', endPointer);
   canvas.addEventListener('pointercancel', endPointer);
-  canvas.addEventListener('pointerleave', () => { if (!mode) { hover = null; pickTarget = null; setEraseTarget(null); redraw(); } });
+  canvas.addEventListener('pointerleave', () => { if (!mode) { hover = null; pickTarget = null; setEraseTarget(null); redraw(0); } });
   canvas.addEventListener('contextmenu', e => e.preventDefault());
 
-  let saveTimer;
   canvas.addEventListener('wheel', e => {
     e.preventDefault();
     const dy = Math.max(-80, Math.min(80, e.deltaY * (e.deltaMode === 1 ? 16 : 1)));
@@ -638,14 +792,14 @@
     else if (!mode && tool === 'erase') setEraseTarget(strokeAt(e.clientX, e.clientY, activeLayer));
     else if (!mode && tool === 'pick') { cursor = [e.clientX, e.clientY]; pickTarget = strokeAt(e.clientX, e.clientY); }
     else if (!mode) hover = snap(w[0], w[1]);
-    clearTimeout(saveTimer); saveTimer = setTimeout(save, 300);
-    redraw();
+    save();
+    redraw(1);
   }, { passive: false });
 
   addEventListener('keydown', e => {
     // Typing in a field or the palette dialog must not trigger tool shortcuts.
     if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && e.target.type !== 'range' || document.getElementById('palDlg').open) return;
-    if (e.code === 'Space') { spaceDown = true; hover = null; setEraseTarget(null); canvas.classList.add('pan'); redraw(); e.preventDefault(); return; }
+    if (e.code === 'Space') { spaceDown = true; hover = null; setEraseTarget(null); canvas.classList.add('pan'); redraw(0); e.preventDefault(); return; }
     const mod = e.metaKey || e.ctrlKey, k = e.key.toLowerCase();
     if (mod && k === 's') { exportFile(); e.preventDefault(); }
     else if (mod && k === 'o') { $('file').click(); e.preventDefault(); }
